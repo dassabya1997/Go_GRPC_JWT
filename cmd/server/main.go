@@ -5,58 +5,210 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
+	"sync"           // for thread-safe map access
+	"time"
 
-	// Import the generated code — this is what protoc created for you
+	"github.com/dassabya1997/Go_GRPC_JWT/internal/auth"
 	pb "github.com/dassabya1997/Go_GRPC_JWT/proto/gen/volume"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
-// ---- 1. Define a struct that "implements" the VolumeService interface ----
-//
-// The generated code (volume_grpc.pb.go) defines an interface called
-// VolumeServiceServer with methods like Ping(), CreateVolume(), etc.
-// Your struct MUST have all those methods — otherwise Go will not compile.
+// ============================================================
+//  Server struct — holds all shared state
+// ============================================================
 
 type server struct {
-	// This line embeds the "unimplemented" version of the interface.
-	// It means: for any method you have NOT written yet, return a
-	// "not implemented" error automatically. Very useful during development.
 	pb.UnimplementedVolumeServiceServer
+
+	mu      sync.RWMutex        // protects the map for concurrent reads/writes
+	volumes map[string]*pb.Volume
 }
 
-// ---- 2. Implement the Ping method ----
+func newServer() *server {
+	return &server{
+		volumes: make(map[string]*pb.Volume),
+	}
+}
+
+// ============================================================
+//  Helper: generate a simple unique ID
+// ============================================================
+
+func generateID() string {
+	return fmt.Sprintf("vol-%d", time.Now().UnixNano())
+}
+
+// ============================================================
+//  Auth RPC — Login (public, no JWT needed to call this)
+// ============================================================
+
+// In a real app you would check against a database.
+// Here we accept one hardcoded user for learning purposes.
+func (s *server) Login(_ context.Context, req *pb.LoginRequest) (*pb.LoginResponse, error) {
+	if req.Username != "admin" || req.Password != "password123" {
+		return nil, status.Error(codes.Unauthenticated, "invalid credentials")
+	}
+
+	token, err := auth.GenerateToken(req.Username)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "failed to generate token")
+	}
+
+	return &pb.LoginResponse{Token: token}, nil
+}
+
+// ============================================================
+//  Ping — health check (public)
+// ============================================================
+
+func (s *server) Ping(_ context.Context, req *pb.PingRequest) (*pb.PingResponse, error) {
+	return &pb.PingResponse{Reply: "Pong! " + req.Message}, nil
+}
+
+// ============================================================
+//  CRUD RPCs (all protected — interceptor checks JWT first)
+// ============================================================
+
+func (s *server) CreateVolume(_ context.Context, req *pb.CreateVolumeRequest) (*pb.CreateVolumeResponse, error) {
+	vol := &pb.Volume{
+		Id:     generateID(),
+		Name:   req.Name,
+		SizeGb: req.SizeGb,
+		Status: "available",
+	}
+
+	s.mu.Lock()
+	s.volumes[vol.Id] = vol
+	s.mu.Unlock()
+
+	log.Printf("Created volume: %s (%s, %dGB)", vol.Id, vol.Name, vol.SizeGb)
+	return &pb.CreateVolumeResponse{Volume: vol}, nil
+}
+
+func (s *server) GetVolume(_ context.Context, req *pb.GetVolumeRequest) (*pb.GetVolumeResponse, error) {
+	s.mu.RLock()
+	vol, ok := s.volumes[req.Id]
+	s.mu.RUnlock()
+
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", req.Id)
+	}
+	return &pb.GetVolumeResponse{Volume: vol}, nil
+}
+
+func (s *server) ListVolumes(_ context.Context, _ *pb.ListVolumesRequest) (*pb.ListVolumesResponse, error) {
+	s.mu.RLock()
+	list := make([]*pb.Volume, 0, len(s.volumes))
+	for _, v := range s.volumes {
+		list = append(list, v)
+	}
+	s.mu.RUnlock()
+
+	return &pb.ListVolumesResponse{Volumes: list}, nil
+}
+
+func (s *server) UpdateVolume(_ context.Context, req *pb.UpdateVolumeRequest) (*pb.UpdateVolumeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vol, ok := s.volumes[req.Id]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", req.Id)
+	}
+
+	if req.Name != "" {
+		vol.Name = req.Name
+	}
+	if req.SizeGb > 0 {
+		vol.SizeGb = req.SizeGb
+	}
+
+	return &pb.UpdateVolumeResponse{Volume: vol}, nil
+}
+
+func (s *server) DeleteVolume(_ context.Context, req *pb.DeleteVolumeRequest) (*pb.DeleteVolumeResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.volumes[req.Id]; !ok {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", req.Id)
+	}
+
+	delete(s.volumes, req.Id)
+	return &pb.DeleteVolumeResponse{Message: "deleted " + req.Id}, nil
+}
+
+// ============================================================
+//  JWT Interceptor — runs before EVERY RPC call
+// ============================================================
 //
-// The signature (inputs and outputs) MUST exactly match what the proto says.
-// context.Context is always the first argument — it carries deadlines, cancellations.
+// An interceptor is gRPC's equivalent of middleware.
+// It sits between the network and your handler functions.
 
-func (s *server) Ping(ctx context.Context, req *pb.PingRequest) (*pb.PingResponse, error) {
-	fmt.Printf("Received Ping: %s\n", req.Message)
-
-	// Build and return the response
-	return &pb.PingResponse{
-		Reply: "Pong from server! You said: " + req.Message,
-	}, nil
+// publicMethods lists RPCs that do NOT need a token.
+var publicMethods = map[string]bool{
+	"/volume.VolumeService/Login": true,
+	"/volume.VolumeService/Ping":  true,
 }
 
-// ---- 3. Main: start the gRPC server ----
+func jwtInterceptor(
+	ctx context.Context,
+	req interface{},
+	info *grpc.UnaryServerInfo,
+	handler grpc.UnaryHandler,
+) (interface{}, error) {
+	// If the method is public, skip auth
+	if publicMethods[info.FullMethod] {
+		return handler(ctx, req)
+	}
+
+	// Extract metadata (HTTP-like headers) from the context
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "missing metadata")
+	}
+
+	// The client sends the token as: authorization: Bearer 
+	values := md["authorization"]
+	if len(values) == 0 {
+		return nil, status.Error(codes.Unauthenticated, "missing authorization header")
+	}
+
+	tokenStr := strings.TrimPrefix(values[0], "Bearer ")
+
+	_, err := auth.ValidateToken(tokenStr)
+	if err != nil {
+		return nil, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
+	}
+
+	// Token is valid — call the actual handler
+	return handler(ctx, req)
+}
+
+// ============================================================
+//  main — wire everything together and start
+// ============================================================
 
 func main() {
-	// Listen on TCP port 50051 on all network interfaces
 	lis, err := net.Listen("tcp", ":50051")
 	if err != nil {
 		log.Fatalf("Failed to listen: %v", err)
 	}
 
-	// Create a new gRPC server (no options yet — we add auth later)
-	grpcServer := grpc.NewServer()
+	// Attach the interceptor to the gRPC server
+	grpcServer := grpc.NewServer(
+		grpc.UnaryInterceptor(jwtInterceptor),
+	)
 
-	// Register YOUR server struct so gRPC knows to route calls to it
-	pb.RegisterVolumeServiceServer(grpcServer, &server{})
+	pb.RegisterVolumeServiceServer(grpcServer, newServer())
 
 	log.Println("gRPC server listening on :50051")
 
-	// Start serving — this blocks forever (until you Ctrl+C)
 	if err := grpcServer.Serve(lis); err != nil {
 		log.Fatalf("Failed to serve: %v", err)
 	}

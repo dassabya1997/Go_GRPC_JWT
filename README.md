@@ -10,9 +10,9 @@ A step-by-step learning project that builds a **gRPC server with JWT authenticat
 |---|---|---|
 | **Phase 1** | ✅ Done | gRPC connection — Ping works end-to-end |
 | **Phase 2** | ✅ Done | Expand proto — full Volume CRUD messages + `Login` RPC, re-generate code |
-| **Phase 3** | 🔜 Next | Implement all CRUD handlers using an in-memory map |
-| **Phase 4** | 🔜 Next | Add `internal/auth/jwt.go` + `jwtInterceptor` on the server |
-| **Phase 5** | 🔜 Next | Full client — Login → store token → call all CRUD methods |
+| **Phase 3** | ✅ Done | Implement all CRUD handlers using an in-memory map |
+| **Phase 4** | ✅ Done | `internal/auth/jwt.go` + `jwtInterceptor` on the server |
+| **Phase 5** | ✅ Done | Full client — Login → store token → call all CRUD methods |
 
 ---
 
@@ -203,8 +203,6 @@ Neither server nor client code depends on each other directly — they only shar
 
 ---
 
----
-
 ## Phase 2 — Expand the Proto (Full CRUD + Login)
 
 > **Goal:** Extend `volume.proto` with all the messages and RPCs that the system will eventually need.  
@@ -312,9 +310,9 @@ service VolumeService {
 | Concept | What it means |
 |---|---|
 | `message Volume { ... }` | A **reusable data shape** — used as a field inside other messages |
-| `repeated Volume volumes` | A **list/array** in proto3 — maps to `[]Volume` in Go |
+| `repeated Volume volumes` | A **list/array** in proto3 — maps to `[]*Volume` in Go |
 | `LoginRequest / LoginResponse` | The **auth handshake** — client sends credentials, server returns a JWT |
-| Field numbers (`= 1`, `= 2`, …) | Used by protobuf for binary encoding — **never reuse or change** a number once the system is deployed |
+| Field numbers (`= 1`, `= 2`, …) | Used by protobuf for binary encoding — **never reuse or change** a number once deployed |
 
 ### Step — Re-generate Go code after proto changes
 
@@ -383,10 +381,442 @@ Go_GRPC_JWT/
 │   ├── server/
 │   │   └── main.go               ← Still only implements Ping; others return Unimplemented
 │   └── client/
-│       └── main.go               ← Still only calls Ping (CRUD calls added in Phase 5)
+│       └── main.go               ← Still only calls Ping
 │
 ├── internal/
 │   └── auth/                     ← Empty for now — jwt.go added in Phase 4
+│
+├── go.mod
+└── go.sum
+```
+
+---
+
+## Phase 3 — Implement CRUD Handlers (In-Memory Store)
+
+> **Goal:** Make the server actually do something.  
+> Implement every RPC using a `map` protected by a `sync.RWMutex`.  
+> `Login` is also implemented here — it accepts one hardcoded user and returns a token (token validation comes in Phase 4).
+
+### What Was Added to `cmd/server/main.go`
+
+#### The server struct now holds shared state
+
+```go
+type server struct {
+    pb.UnimplementedVolumeServiceServer
+
+    mu      sync.RWMutex         // protects the map for concurrent reads/writes
+    volumes map[string]*pb.Volume
+}
+
+func newServer() *server {
+    return &server{volumes: make(map[string]*pb.Volume)}
+}
+```
+
+The `sync.RWMutex` allows **multiple concurrent readers** but only **one writer at a time** — essential because gRPC handles each RPC in its own goroutine.
+
+#### ID generation
+
+```go
+func generateID() string {
+    return fmt.Sprintf("vol-%d", time.Now().UnixNano())
+}
+```
+
+Uses nanosecond timestamps for uniqueness — good enough for a learning project.
+
+#### Login handler (hardcoded user)
+
+```go
+func (s *server) Login(_ context.Context, req *pb.LoginRequest) (*pb.LoginResponse, error) {
+    if req.Username != "admin" || req.Password != "password123" {
+        return nil, status.Error(codes.Unauthenticated, "invalid credentials")
+    }
+    token, err := auth.GenerateToken(req.Username)
+    if err != nil {
+        return nil, status.Error(codes.Internal, "failed to generate token")
+    }
+    return &pb.LoginResponse{Token: token}, nil
+}
+```
+
+#### CRUD handlers — all follow the same pattern
+
+| Handler | Lock type | Logic |
+|---|---|---|
+| `CreateVolume` | Write lock | Generates ID, sets status `"available"`, stores in map |
+| `GetVolume` | Read lock | Looks up by ID, returns `NotFound` if missing |
+| `ListVolumes` | Read lock | Iterates the map, returns all volumes as a slice |
+| `UpdateVolume` | Write lock | Looks up by ID, patches non-zero fields only |
+| `DeleteVolume` | Write lock | Looks up by ID, deletes from map |
+
+### Key Concepts Introduced in Phase 3
+
+| Concept | What it means |
+|---|---|
+| `sync.RWMutex` | Allows many concurrent readers, exclusive writer — prevents data races |
+| `status.Error(codes.NotFound, …)` | gRPC uses its own error codes — never return raw Go errors from handlers |
+| `status.Errorf(codes.NotFound, …)` | Formatted version, works like `fmt.Errorf` |
+| `codes.Unauthenticated` | Correct code for "wrong credentials" or "missing/bad token" |
+| Partial update pattern | Only update a field if the request value is non-zero — safe for partial updates |
+
+---
+
+## Phase 4 — JWT Auth (`internal/auth/jwt.go` + interceptor)
+
+> **Goal:** Secure the protected RPCs.  
+> Create a JWT helper package, then plug a **unary interceptor** into the gRPC server.  
+> The interceptor runs before every RPC and rejects calls without a valid token.
+
+### New file — `internal/auth/jwt.go`
+
+```go
+package auth
+
+import (
+    "errors"
+    "time"
+    "github.com/golang-jwt/jwt/v5"
+)
+
+// secretKey signs tokens. In production: load from an environment variable.
+var secretKey = []byte("my-super-secret-key-change-in-production")
+
+// Claims is the payload stored inside the JWT.
+type Claims struct {
+    Username string `json:"username"`
+    jwt.RegisteredClaims
+}
+
+// GenerateToken signs a new JWT for username, valid for 1 hour.
+func GenerateToken(username string) (string, error) {
+    claims := &Claims{
+        Username: username,
+        RegisteredClaims: jwt.RegisteredClaims{
+            ExpiresAt: jwt.NewNumericDate(time.Now().Add(1 * time.Hour)),
+            IssuedAt:  jwt.NewNumericDate(time.Now()),
+        },
+    }
+    token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+    return token.SignedString(secretKey)
+}
+
+// ValidateToken parses and validates a JWT string.
+// Returns Claims on success, error if invalid or expired.
+func ValidateToken(tokenStr string) (*Claims, error) {
+    token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (interface{}, error) {
+        if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+            return nil, errors.New("unexpected signing method")
+        }
+        return secretKey, nil
+    })
+    if err != nil {
+        return nil, err
+    }
+    claims, ok := token.Claims.(*Claims)
+    if !ok || !token.Valid {
+        return nil, errors.New("invalid token")
+    }
+    return claims, nil
+}
+```
+
+### How JWT works here
+
+```
+Client                              Server
+  │                                   │
+  │── Login(username, password) ──────▶│
+  │                                   │  Check credentials
+  │◀── LoginResponse{token} ──────────│  GenerateToken() → signed JWT
+  │                                   │
+  │── CreateVolume + "Bearer <token>" ─▶│
+  │                                   │  jwtInterceptor runs first
+  │                                   │  ValidateToken() → ok
+  │                                   │  → handler runs
+  │◀── CreateVolumeResponse ──────────│
+  │                                   │
+  │── ListVolumes (no token) ──────────▶│
+  │                                   │  jwtInterceptor: missing header
+  │◀── codes.Unauthenticated ─────────│
+```
+
+### The JWT Interceptor
+
+A **unary interceptor** is gRPC's middleware pattern — it wraps every unary (request/response) RPC call.
+
+```go
+var publicMethods = map[string]bool{
+    "/volume.VolumeService/Login": true,
+    "/volume.VolumeService/Ping":  true,
+}
+
+func jwtInterceptor(
+    ctx context.Context,
+    req interface{},
+    info *grpc.UnaryServerInfo,
+    handler grpc.UnaryHandler,
+) (interface{}, error) {
+    // Public methods bypass auth
+    if publicMethods[info.FullMethod] {
+        return handler(ctx, req)
+    }
+
+    // Extract gRPC metadata (equivalent to HTTP headers)
+    md, ok := metadata.FromIncomingContext(ctx)
+    if !ok {
+        return nil, status.Error(codes.Unauthenticated, "missing metadata")
+    }
+
+    values := md["authorization"]
+    if len(values) == 0 {
+        return nil, status.Error(codes.Unauthenticated, "missing authorization header")
+    }
+
+    tokenStr := strings.TrimPrefix(values[0], "Bearer ")
+
+    if _, err := auth.ValidateToken(tokenStr); err != nil {
+        return nil, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
+    }
+
+    // Token valid — call the real handler
+    return handler(ctx, req)
+}
+```
+
+### Registering the interceptor on the server
+
+```go
+grpcServer := grpc.NewServer(
+    grpc.UnaryInterceptor(jwtInterceptor),
+)
+```
+
+### Key Concepts Introduced in Phase 4
+
+| Concept | What it means |
+|---|---|
+| `grpc.UnaryInterceptor(fn)` | Attaches middleware that wraps every non-streaming RPC |
+| `grpc.UnaryServerInfo.FullMethod` | The full RPC path, e.g. `"/volume.VolumeService/CreateVolume"` |
+| `metadata.FromIncomingContext(ctx)` | Reads gRPC metadata (headers) the client attached to the call |
+| `jwt.SigningMethodHS256` | HMAC-SHA256 — symmetric signing (same key signs and verifies) |
+| `jwt.RegisteredClaims` | Standard JWT fields: `ExpiresAt`, `IssuedAt`, `Issuer`, etc. |
+
+---
+
+## Phase 5 — Full Client (Login → Token → CRUD)
+
+> **Goal:** Wire up the complete client flow end-to-end.  
+> The client logs in, receives a JWT, attaches it to every subsequent request via gRPC metadata, exercises every CRUD operation, and demonstrates that an unauthenticated call is rejected.
+
+### What `cmd/client/main.go` Now Does
+
+```
+1. Connect to localhost:50051 (no TLS)
+2. Login(admin / password123)  → receive JWT
+3. Build authCtx() helper      → context with "authorization: Bearer <token>"
+4. CreateVolume                → creates "my-first-volume" (100 GB)
+5. GetVolume                   → fetches the volume back by ID
+6. ListVolumes                 → lists all volumes (count = 1)
+7. UpdateVolume                → renames to "renamed-volume", size → 200 GB
+8. DeleteVolume                → removes the volume
+9. ListVolumes (no token)      → expected Unauthenticated error
+```
+
+### Full `cmd/client/main.go`
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "time"
+
+    pb "github.com/dassabya1997/Go_GRPC_JWT/proto/gen/volume"
+
+    "google.golang.org/grpc"
+    "google.golang.org/grpc/credentials/insecure"
+    "google.golang.org/grpc/metadata"
+)
+
+func main() {
+    // ---- 1. Connect ----
+    conn, err := grpc.NewClient(
+        "localhost:50051",
+        grpc.WithTransportCredentials(insecure.NewCredentials()),
+    )
+    if err != nil {
+        log.Fatalf("Connect failed: %v", err)
+    }
+    defer conn.Close()
+
+    client := pb.NewVolumeServiceClient(conn)
+
+    // ---- 2. Login to get a JWT ----
+    loginCtx, cancelLogin := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancelLogin()
+
+    loginResp, err := client.Login(loginCtx, &pb.LoginRequest{
+        Username: "admin",
+        Password: "password123",
+    })
+    if err != nil {
+        log.Fatalf("Login failed: %v", err)
+    }
+    fmt.Printf("Logged in. Token: %s...\n\n", loginResp.Token[:20])
+
+    // ---- 3. Helper: create a context that carries the JWT ----
+    //
+    // metadata.AppendToOutgoingContext adds key-value pairs to the context.
+    // gRPC sends them as headers to the server.
+    authCtx := func() context.Context {
+        ctx, _ := context.WithTimeout(context.Background(), 5*time.Second) //nolint
+        return metadata.AppendToOutgoingContext(ctx,
+            "authorization", "Bearer "+loginResp.Token,
+        )
+    }
+
+    // ---- 4. Create a volume ----
+    createResp, err := client.CreateVolume(authCtx(), &pb.CreateVolumeRequest{
+        Name:   "my-first-volume",
+        SizeGb: 100,
+    })
+    if err != nil {
+        log.Fatalf("CreateVolume failed: %v", err)
+    }
+    vol := createResp.Volume
+    fmt.Printf("Created:  ID=%s  Name=%s  Size=%dGB  Status=%s\n\n",
+        vol.Id, vol.Name, vol.SizeGb, vol.Status)
+
+    // ---- 5. Get it back ----
+    getResp, err := client.GetVolume(authCtx(), &pb.GetVolumeRequest{Id: vol.Id})
+    if err != nil {
+        log.Fatalf("GetVolume failed: %v", err)
+    }
+    fmt.Printf("Got:      %+v\n\n", getResp.Volume)
+
+    // ---- 6. List all ----
+    listResp, err := client.ListVolumes(authCtx(), &pb.ListVolumesRequest{})
+    if err != nil {
+        log.Fatalf("ListVolumes failed: %v", err)
+    }
+    fmt.Printf("Total volumes: %d\n\n", len(listResp.Volumes))
+
+    // ---- 7. Update ----
+    updateResp, err := client.UpdateVolume(authCtx(), &pb.UpdateVolumeRequest{
+        Id:     vol.Id,
+        Name:   "renamed-volume",
+        SizeGb: 200,
+    })
+    if err != nil {
+        log.Fatalf("UpdateVolume failed: %v", err)
+    }
+    fmt.Printf("Updated:  %+v\n\n", updateResp.Volume)
+
+    // ---- 8. Delete ----
+    delResp, err := client.DeleteVolume(authCtx(), &pb.DeleteVolumeRequest{Id: vol.Id})
+    if err != nil {
+        log.Fatalf("DeleteVolume failed: %v", err)
+    }
+    fmt.Printf("Deleted:  %s\n\n", delResp.Message)
+
+    // ---- 9. Try without auth — should get Unauthenticated error ----
+    noAuthCtx, cancelNoAuth := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancelNoAuth()
+
+    _, err = client.ListVolumes(noAuthCtx, &pb.ListVolumesRequest{})
+    if err != nil {
+        fmt.Printf("Expected error (no auth): %v\n", err)
+    }
+}
+```
+
+### Key Concepts Introduced in Phase 5
+
+| Concept | What it means |
+|---|---|
+| `metadata.AppendToOutgoingContext` | Attaches key-value pairs to outgoing gRPC calls — equivalent to HTTP request headers |
+| `"authorization": "Bearer <token>"` | The conventional header name gRPC servers read via `md["authorization"]` |
+| `authCtx()` closure | Returns a fresh context with a timeout + token baked in — reusable for every call |
+| `context.WithTimeout` per-call | Each RPC gets its own deadline — a slow call doesn't block later ones |
+
+---
+
+## Running the Full Project (Phases 3–5)
+
+Open **two terminals** in the project root.
+
+**Terminal 1 — start the server:**
+
+```bash
+go run ./cmd/server/main.go
+```
+
+Expected output:
+```
+2026/07/12 18:00:00 gRPC server listening on :50051
+```
+
+**Terminal 2 — run the client:**
+
+```bash
+go run ./cmd/client/main.go
+```
+
+Expected output:
+```
+Logged in. Token: eyJhbGciOiJIUzI1N...
+
+Created:  ID=vol-1234567890  Name=my-first-volume  Size=100GB  Status=available
+
+Got:      id:"vol-1234567890"  name:"my-first-volume"  size_gb:100  status:"available"
+
+Total volumes: 1
+
+Updated:  id:"vol-1234567890"  name:"renamed-volume"  size_gb:200  status:"available"
+
+Deleted:  deleted vol-1234567890
+
+Expected error (no auth): rpc error: code = Unauthenticated desc = missing authorization header
+```
+
+**Server terminal will also log each operation:**
+```
+2026/07/12 18:00:01 Created volume: vol-1234567890 (my-first-volume, 100GB)
+```
+
+**Full build check:**
+
+```bash
+go build ./...
+```
+
+---
+
+## Final Project Structure
+
+```
+Go_GRPC_JWT/
+│
+├── proto/
+│   ├── volume.proto              ← Full API contract (7 RPCs)
+│   └── gen/volume/               ← Auto-generated — do NOT edit
+│       ├── volume.pb.go          ← All message structs
+│       └── volume_grpc.pb.go     ← Full service interface + client stub
+│
+├── cmd/
+│   ├── server/
+│   │   └── main.go               ← All 7 RPCs implemented + JWT interceptor
+│   └── client/
+│       └── main.go               ← Login → token → full CRUD demo
+│
+├── internal/
+│   └── auth/
+│       └── jwt.go                ← GenerateToken() + ValidateToken()
 │
 ├── go.mod
 └── go.sum
@@ -400,15 +830,17 @@ Go_GRPC_JWT/
 |---|---|---|
 | `google.golang.org/grpc` | v1.82.0 | gRPC runtime |
 | `google.golang.org/protobuf` | v1.36.11 | Protocol Buffers runtime |
-| `github.com/golang-jwt/jwt/v5` | v5.3.1 | JWT (used in Phase 4) |
+| `github.com/golang-jwt/jwt/v5` | v5.3.1 | JWT signing and validation |
 
 ---
 
 ## What Comes Next
 
-| Phase | What gets added |
+| Topic | What gets added |
 |---|---|
-| **Phase 3** | Implement all CRUD handlers (`CreateVolume`, `GetVolume`, `ListVolumes`, `UpdateVolume`, `DeleteVolume`, `Login`) using an in-memory `map` |
-| **Phase 4** | Add `internal/auth/jwt.go` (sign + validate tokens) + `jwtInterceptor` on the server |
-| **Phase 5** | Full client — `Login` → store token → attach token to metadata → call all CRUD methods |
-| **Next Steps** | SQLite persistence, TLS, streaming, Docker, grpcurl, refresh tokens |
+| **SQLite persistence** | Replace the in-memory map with a real database |
+| **TLS** | Add server-side certificates so the connection is encrypted |
+| **Streaming RPCs** | Use `stream` keyword in proto for server-push or bidirectional flows |
+| **Refresh tokens** | Issue short-lived access tokens + long-lived refresh tokens |
+| **grpcurl** | Test the server from the command line without writing a client |
+| **Docker** | Containerise the server with a multi-stage `Dockerfile` |
