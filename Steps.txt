@@ -1,0 +1,29 @@
+Create Ptoject check commands: go version , protoc
+file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/grpc-volume-crud-guide.html
+
+#Install go plugins
+go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+
+# path
+sabyasachidas@Sabyasachis-MacBook-Pro CustomGoGRPC project % go env GOPATH
+/Users/sabyasachidas/go
+
+sabyasachidas@Sabyasachis-MacBook-Pro CustomGoGRPC project % export PATH="$PATH:/Users/sabyasachidas/go/bin"
+
+# Create all the sub-directories we need
+mkdir -p proto
+mkdir -p cmd/server
+mkdir -p cmd/client
+mkdir -p internal/auth
+
+# Initialise the Go module
+go mod init github.com/dassabya1997/Go_GRPC_JWT --> created go.mod
+
+
+#Run these commands to download the gRPC and JWT libraries:
+go get google.golang.org/grpc
+go get google.golang.org/protobuf
+go get github.com/golang-jwt/jwt/v5
+
+follow : file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/grpc-volume-crud-guide.html

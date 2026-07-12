@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package volume;
+
+// This tells the compiler where to put the generated Go files
+option go_package = "github.com/dassabya1997/Go_GRPC_JWT/proto/gen/volume";
+
+// --- Messages (data shapes) ---
+message PingRequest {
+  string message = 1;   // field number 1, type string, named "message"
+}
+
+message PingResponse {
+  string reply = 1;
+}
+
+// --- Service (the functions the server exposes) ---
+service VolumeService {
+  rpc Ping(PingRequest) returns (PingResponse);
+}
