@@ -45,7 +45,8 @@ func main() {
 	// context. gRPC sends them as headers to the server.
 
 	authCtx := func() context.Context {
-		ctx, _ := context.WithTimeout(context.Background(), 5*time.Second) //nolint
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 		return metadata.AppendToOutgoingContext(ctx,
 			"authorization", "Bearer "+loginResp.Token,
 		)
