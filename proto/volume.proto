@@ -2,19 +2,93 @@ syntax = "proto3";
 
 package volume;
 
-// This tells the compiler where to put the generated Go files
 option go_package = "github.com/dassabya1997/Go_GRPC_JWT/proto/gen/volume";
 
-// --- Messages (data shapes) ---
-message PingRequest {
-  string message = 1;   // field number 1, type string, named "message"
+// ==============================
+//  DATA SHAPES (Messages)
+// ==============================
+
+// A Volume represents a storage volume in our system
+message Volume {
+  string id          = 1;  // unique identifier (we generate this)
+  string name        = 2;  // human-readable name
+  int32  size_gb     = 3;  // size in gigabytes
+  string status      = 4;  // "available", "in-use", "deleted"
 }
 
-message PingResponse {
-  string reply = 1;
+// ---- Auth messages ----
+
+message LoginRequest {
+  string username = 1;
+  string password = 2;
 }
 
-// --- Service (the functions the server exposes) ---
+message LoginResponse {
+  string token = 1;  // JWT token — client must send this with every request
+}
+
+// ---- Ping (keep for health checks) ----
+
+message PingRequest  { string message = 1; }
+message PingResponse { string reply   = 1; }
+
+// ---- CRUD messages ----
+
+message CreateVolumeRequest  { 
+    string name = 1; 
+    int32 size_gb = 2; 
+}
+
+message CreateVolumeResponse { 
+    Volume volume = 1; 
+}
+
+message GetVolumeRequest { 
+    string id = 1; 
+}
+
+message GetVolumeResponse    {
+    Volume volume = 1;
+}
+
+message ListVolumesRequest   {}   // no filter for now
+
+// "repeated" = a list/array
+message ListVolumesResponse  { 
+    repeated Volume volumes = 1; 
+} 
+
+message UpdateVolumeRequest  { 
+    string id = 1; 
+    string name = 2; 
+    int32 size_gb = 3; 
+}
+
+message UpdateVolumeResponse { 
+    Volume volume = 1; 
+}
+
+message DeleteVolumeRequest  { 
+    string id = 1; 
+}
+
+message DeleteVolumeResponse { 
+    string message = 1; 
+}
+
+// ==============================
+//  SERVICE (the API methods)
+// ==============================
+
 service VolumeService {
-  rpc Ping(PingRequest) returns (PingResponse);
+  // Public — no token needed
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc Ping(PingRequest)   returns (PingResponse);
+
+  // Protected — JWT required (enforced by server interceptor, not proto)
+  rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
+  rpc GetVolume   (GetVolumeRequest)    returns (GetVolumeResponse);
+  rpc ListVolumes (ListVolumesRequest)  returns (ListVolumesResponse);
+  rpc UpdateVolume(UpdateVolumeRequest) returns (UpdateVolumeResponse);
+  rpc DeleteVolume(DeleteVolumeRequest) returns (DeleteVolumeResponse);
 }
