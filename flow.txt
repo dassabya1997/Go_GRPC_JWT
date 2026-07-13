@@ -1,0 +1,19 @@
+Login flow: 
+file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/login-flow-deep-dive.html
+
+createVolume flow:
+file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/create-flow.html
+
+READ Flow: GetVolume + ListVolumes 
+file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/read-flow-explanation.html
+
+
+UPDATE Flow — Deep Dive :
+file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/update-flow.html
+
+
+DELETE Flow - Deep Dive:
+file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/delete-flow.html
+
+Overall flow:
+file:///private/var/folders/hj/xpfn1ty10ygfppcy9dk473800000gn/T/bob-artifacts/grpc-jwt-flow.html

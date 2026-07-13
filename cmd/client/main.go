@@ -45,7 +45,10 @@ func main() {
 	// context. gRPC sends them as headers to the server.
 
 	authCtx := func() context.Context {
-		ctx, _ := context.WithTimeout(context.Background(), 5*time.Second) //nolint
+		ctx, _ := context.WithTimeout(context.Background(), 5*time.Second) //nolint// ② Attach the JWT as gRPC outgoing metadata.
+    	
+		//   "authorization" becomes a lowercase header key.
+   		//   The value is literally the string "Bearer eyJhbGci..."
 		return metadata.AppendToOutgoingContext(ctx,
 			"authorization", "Bearer "+loginResp.Token,
 		)
@@ -63,6 +66,10 @@ func main() {
 	fmt.Printf("Created: ID=%s Name=%s Size=%dGB Status=%s\n\n", vol.Id, vol.Name, vol.SizeGb, vol.Status)
 
 	// ---- 5. Get it back ----
+	// vol.Id was captured from the CreateVolume response earlier (line 65).
+	// authCtx() injects the "authorization" metadata header.
+	// &pb.GetVolumeRequest{Id: vol.Id} is the request proto message — only
+	//   one field: the string ID of the volume we want to fetch.
 	getResp, err := client.GetVolume(authCtx(), &pb.GetVolumeRequest{Id: vol.Id})
 	if err != nil {
 		log.Fatalf("GetVolume failed: %v", err)
@@ -70,6 +77,9 @@ func main() {
 	fmt.Printf("Got: %+v\n\n", getResp.Volume)
 
 	// ---- 6. List all ----
+	// authCtx() injects the "authorization" metadata header.
+	// &pb.ListVolumesRequest{} is an EMPTY message (proto: message ListVolumesRequest {})
+	// No filter, no pagination — returns everything. Still needs auth.
 	listResp, err := client.ListVolumes(authCtx(), &pb.ListVolumesRequest{})
 	if err != nil {
 		log.Fatalf("ListVolumes failed: %v", err)

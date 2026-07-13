@@ -162,31 +162,41 @@ func jwtInterceptor(
 	info *grpc.UnaryServerInfo,
 	handler grpc.UnaryHandler,
 ) (interface{}, error) {
-	// If the method is public, skip auth
-	if publicMethods[info.FullMethod] {
-		return handler(ctx, req)
-	}
+	// ① Check if this RPC is on the public allow-list
+    if publicMethods[info.FullMethod] {
+        return handler(ctx, req)  // skip straight to the handler
+    }
 
-	// Extract metadata (HTTP-like headers) from the context
+	// ② Extract incoming metadata from the context.
+    //    metadata.FromIncomingContext reads the gRPC headers the client attached.
+    //    ok=false means gRPC didn't attach metadata at all (very unusual).
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		return nil, status.Error(codes.Unauthenticated, "missing metadata")
 	}
 
+	// ③ Read the "authorization" key from metadata.
+    //    md["authorization"] returns a []string (multiple values allowed in HTTP/2).
+    //    If empty → client sent no Authorization header → reject immediately.
 	// The client sends the token as: authorization: Bearer 
 	values := md["authorization"]
 	if len(values) == 0 {
 		return nil, status.Error(codes.Unauthenticated, "missing authorization header")
 	}
 
+	// ④ Strip the "Bearer " prefix to isolate the raw JWT string.
+    //    strings.TrimPrefix is safe — if the prefix isn't there it returns the string unchanged.
+    //    Raw JWT format: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VybmFtZSI6ImFkbWluIiwiZXhwIjoxNzE5ODI3MDU2fQ.xxxx
 	tokenStr := strings.TrimPrefix(values[0], "Bearer ")
 
+	// ⑤ Validate the JWT. Returns claims (username, expiry) if valid.
+    //    Any signature mismatch, expired token, or wrong algorithm → error → reject.
 	_, err := auth.ValidateToken(tokenStr)
 	if err != nil {
 		return nil, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
 	}
 
-	// Token is valid — call the actual handler
+	// ⑥ Token is valid → pass control to the actual handler
 	return handler(ctx, req)
 }
 

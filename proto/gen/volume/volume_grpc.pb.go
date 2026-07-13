@@ -54,6 +54,8 @@ func NewVolumeServiceClient(cc grpc.ClientConnInterface) VolumeServiceClient {
 func (c *volumeServiceClient) Login(ctx context.Context, in *LoginRequest, opts ...grpc.CallOption) (*LoginResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(LoginResponse)
+
+	// KEY LINE — serialise LoginRequest → Protobuf bytes, send to server, deserialise response
 	err := c.cc.Invoke(ctx, VolumeService_Login_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
